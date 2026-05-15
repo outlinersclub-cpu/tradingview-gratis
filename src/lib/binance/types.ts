@@ -42,3 +42,7 @@ export interface SymbolInfo {
   quoteAsset: string;
   status: string;
 }
+
+
+  // Fuente de datos del simbolo — "binance" para crypto, "forex" para pares fiat
+export type SymbolSource = "binance" | "forex";
