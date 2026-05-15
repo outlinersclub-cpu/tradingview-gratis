@@ -13,6 +13,7 @@ import {
   type UTCTimestamp,
 } from "lightweight-charts";
 import { fetchKlines } from "@/lib/binance/rest";
+import { fetchForexKlines, getForexPair, isForexSymbol } from "@/lib/forex/rest";
 import { getBinanceWS } from "@/lib/binance/ws";
 import { ema, rsi, macd } from "@/lib/indicators";
 import type { Candle, Timeframe } from "@/lib/binance/types";
@@ -631,7 +632,13 @@ export function PriceChart({ symbol, timeframe }: Props) {
 
     async function load() {
       try {
-        const klines = await fetchKlines(symbol, timeframe, 1000);
+        // Detectar si es forex o crypto
+      const isForex = isForexSymbol(symbol);
+      const forexPair = isForex ? getForexPair(symbol) : null;
+
+      const klines = isForex && forexPair
+        ? await fetchForexKlines(forexPair.from, forexPair.to, timeframe)
+        : await fetchKlines(symbol, timeframe, 1000);
         if (cancelled) return;
         candlesRef.current = klines;
         if (candleSeriesRef.current) {
@@ -668,6 +675,9 @@ export function PriceChart({ symbol, timeframe }: Props) {
             pct: prev.close === 0 ? 0 : ((last.close - prev.close) / prev.close) * 100,
           });
         }
+
+        // Solo suscribir WebSocket para crypto (no para forex)
+        if (!isForex) {
 
         const ws = getBinanceWS();
         unsub = ws.subscribeKline({
@@ -709,6 +719,8 @@ export function PriceChart({ symbol, timeframe }: Props) {
             });
           },
         });
+          } // end if (!isForex)
+        } // end if (!isForex)
       } catch (e) {
         console.error("Failed to load chart data:", e);
       }
@@ -797,7 +809,7 @@ export function PriceChart({ symbol, timeframe }: Props) {
             <span className="text-tv-text-muted">·</span>
             <span className="uppercase text-tv-text-muted">{timeframe}</span>
             <span className="text-tv-text-muted">·</span>
-            <span className="text-tv-text-muted">Binance</span>
+            <span className="text-tv-text-muted">{isForexSymbol(symbol) ? "Frankfurter" : "Binance"}</span>
           </div>
           {hover && (
             <div className="flex items-center gap-x-3 text-[11px]">
