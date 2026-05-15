@@ -2,7 +2,8 @@
 
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
-import type { Timeframe } from "@/lib/binance/types";
+import type { Timeframe, SymbolSource } from "@/lib/binance/types";
+import { isForexSymbol } from "@/lib/forex/rest";
 
 export type IndicatorKey =
   | "ema20"
@@ -60,10 +61,12 @@ export const DEFAULT_WATCHLIST = [
   "AVAXUSDT",
   "LINKUSDT",
   "MATICUSDT",
+  "USDCOP",
 ];
 
 interface ChartState {
   symbol: string;
+  symbolSource: SymbolSource;
   timeframe: Timeframe;
   /** Indicator is added to the chart (appears in pill + renders unless hidden) */
   indicators: Record<IndicatorKey, boolean>;
@@ -100,6 +103,7 @@ export const useChartStore = create<ChartState>()(
   persist(
     (set) => ({
       symbol: "BTCUSDT",
+      symbolSource: "binance" as SymbolSource,
       timeframe: "15m" as Timeframe,
       indicators: {
         ema20: true,
@@ -124,12 +128,15 @@ export const useChartStore = create<ChartState>()(
       symbolDialogOpen: false,
       settingsTarget: null,
 
-      setSymbol: (symbol) => set({ symbol }),
+      setSymbol: (symbol) =>
+        set({
+          symbol,
+          symbolSource: isForexSymbol(symbol) ? "forex" : "binance",
+        }),
       setTimeframe: (timeframe) => set({ timeframe }),
       toggleIndicator: (key) =>
         set((s) => ({
           indicators: { ...s.indicators, [key]: !s.indicators[key] },
-          // When re-adding, ensure not hidden
           hidden: !s.indicators[key]
             ? { ...s.hidden, [key]: false }
             : s.hidden,
@@ -181,6 +188,7 @@ export const useChartStore = create<ChartState>()(
       name: "tv-gratis-chart-state",
       partialize: (s) => ({
         symbol: s.symbol,
+        symbolSource: s.symbolSource,
         timeframe: s.timeframe,
         indicators: s.indicators,
         hidden: s.hidden,
