@@ -14,8 +14,9 @@ import {
 } from "lightweight-charts";
 import { fetchKlines } from "@/lib/binance/rest";
 import { getBinanceWS } from "@/lib/binance/ws";
-import { ema, rsi, macd } from "@/lib/indicators";
+import { ema, rsi, macd, bollingerBands, superTrend } from "@/lib/indicators";
 import type { Candle, Timeframe } from "@/lib/binance/types";
+import { useReplayStore } from "@/lib/store/replay-store";
 import {
   INDICATOR_COLORS,
   useChartStore,
@@ -24,6 +25,11 @@ import {
 import { formatPrice, formatVolume } from "@/lib/format";
 import { IndicatorPill } from "./IndicatorPill";
 import { MeasureOverlay } from "./MeasureOverlay";
+import { DrawingOverlay } from "./DrawingOverlay";
+import { DrawingToolbar } from "./DrawingToolbar";
+import { type Drawing, type Point } from "@/lib/store/chart-store";
+import { Bell, X } from "lucide-react";
+import { useAlertStore, type Alert } from "@/lib/store/alert-store";
 
 interface MeasurePoint {
   time: number;
@@ -84,6 +90,8 @@ interface LastValues {
   macdSignal?: number;
   macdHist?: number;
   volume?: number;
+  bb?: { upper: number; basis: number; lower: number } | null;
+  supertrend?: { value: number; trend: "up" | "down" } | null;
 }
 
 interface PaneOffset {
@@ -108,6 +116,11 @@ export function PriceChart({ symbol, timeframe }: Props) {
   const candlesRef = useRef<Candle[]>([]);
   const priceLinesMapRef = useRef<Map<string, IPriceLine>>(new Map());
 
+  const bbBasisRef = useRef<ISeriesApi<"Line"> | null>(null);
+  const bbUpperRef = useRef<ISeriesApi<"Line"> | null>(null);
+  const bbLowerRef = useRef<ISeriesApi<"Line"> | null>(null);
+  const supertrendRef = useRef<ISeriesApi<"Line"> | null>(null);
+
   const indicators = useChartStore((s) => s.indicators);
   const hidden = useChartStore((s) => s.hidden);
   const config = useChartStore((s) => s.config);
@@ -117,6 +130,15 @@ export function PriceChart({ symbol, timeframe }: Props) {
   const removeIndicator = useChartStore((s) => s.removeIndicator);
   const toggleHidden = useChartStore((s) => s.toggleHidden);
   const setSettingsTarget = useChartStore((s) => s.setSettingsTarget);
+  const addDrawing = useChartStore((s) => s.addDrawing);
+  const setTool = useChartStore((s) => s.setTool);
+  const selectedDrawingId = useChartStore((s) => s.selectedDrawingId);
+
+  const isReplayActive = useReplayStore((s) => s.isReplayActive);
+  const replayIndex = useReplayStore((s) => s.replayIndex);
+  const allCandles = useReplayStore((s) => s.allCandles);
+  const setSelectedDrawingId = useChartStore((s) => s.setSelectedDrawingId);
+  const deleteDrawing = useChartStore((s) => s.deleteDrawing);
 
   // Refs to avoid recreating subscribeClick on every tool change
   const toolRef = useRef(tool);
@@ -127,6 +149,16 @@ export function PriceChart({ symbol, timeframe }: Props) {
   symbolRef.current = symbol;
   const configRef = useRef(config);
   configRef.current = config;
+  const addDrawingRef = useRef(addDrawing);
+  addDrawingRef.current = addDrawing;
+  const setToolRef = useRef(setTool);
+  setToolRef.current = setTool;
+  const selectedDrawingIdRef = useRef(selectedDrawingId);
+  selectedDrawingIdRef.current = selectedDrawingId;
+  const deleteDrawingRef = useRef(deleteDrawing);
+  deleteDrawingRef.current = deleteDrawing;
+  const setSelectedDrawingIdRef = useRef(setSelectedDrawingId);
+  setSelectedDrawingIdRef.current = setSelectedDrawingId;
 
   const [hover, setHover] = useState<HoverInfo | null>(null);
   const [lastPrice, setLastPrice] = useState<{ value: number; pct: number } | null>(null);
@@ -136,6 +168,75 @@ export function PriceChart({ symbol, timeframe }: Props) {
   const [renderTick, setRenderTick] = useState(0);
   const measureRef = useRef(measure);
   measureRef.current = measure;
+
+  // Alerts store and notifications state
+  const checkAlerts = useAlertStore((s) => s.checkAlerts);
+  const setCurrentPrice = useAlertStore((s) => s.setCurrentPrice);
+
+  interface NotificationItem {
+    id: string;
+    symbol: string;
+    price: number;
+    condition: "above" | "below";
+    actualPrice: number;
+  }
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+
+  const triggerAlertTelegram = async (alert: Alert, actualPrice: number) => {
+    try {
+      const res = await fetch("/api/alerts/notify", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          symbol: alert.symbol,
+          price: alert.price,
+          condition: alert.condition,
+          actualPrice,
+          chatId: useAlertStore.getState().telegramChatId,
+        }),
+      });
+      if (!res.ok) {
+        console.error("Failed to send Telegram alert notification");
+      }
+    } catch (error) {
+      console.error("Error sending Telegram alert notification:", error);
+    }
+  };
+
+  const [activeDrawing, setActiveDrawing] = useState<{
+    type: "trendline" | "fibonacci";
+    a: Point;
+    b: Point;
+  } | null>(null);
+  const activeDrawingRef = useRef(activeDrawing);
+  activeDrawingRef.current = activeDrawing;
+
+  // Keyboard listener for deleting selected drawings
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (
+        (e.key === "Delete" || e.key === "Backspace") &&
+        selectedDrawingIdRef.current
+      ) {
+        const activeEl = document.activeElement;
+        if (
+          activeEl &&
+          (activeEl.tagName === "INPUT" ||
+            activeEl.tagName === "TEXTAREA" ||
+            (activeEl as HTMLElement).isContentEditable)
+        ) {
+          return;
+        }
+        e.preventDefault();
+        deleteDrawingRef.current(selectedDrawingIdRef.current);
+        setSelectedDrawingIdRef.current(null);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
 
   // Helper — compute pane top offsets from chart layout
   function recomputePaneOffsets() {
@@ -217,6 +318,33 @@ export function PriceChart({ symbol, timeframe }: Props) {
       lastValueVisible: false,
     });
 
+    bbBasisRef.current = chart.addSeries(LineSeries, {
+      color: INDICATOR_COLORS.bb,
+      lineWidth: 1,
+      priceLineVisible: false,
+      lastValueVisible: false,
+    });
+    bbUpperRef.current = chart.addSeries(LineSeries, {
+      color: `${INDICATOR_COLORS.bb}aa`,
+      lineWidth: 1,
+      priceLineVisible: false,
+      lastValueVisible: false,
+      lineStyle: 2,
+    });
+    bbLowerRef.current = chart.addSeries(LineSeries, {
+      color: `${INDICATOR_COLORS.bb}aa`,
+      lineWidth: 1,
+      priceLineVisible: false,
+      lastValueVisible: false,
+      lineStyle: 2,
+    });
+    supertrendRef.current = chart.addSeries(LineSeries, {
+      color: INDICATOR_COLORS.supertrend,
+      lineWidth: 2,
+      priceLineVisible: false,
+      lastValueVisible: false,
+    });
+
     chartRef.current = chart;
 
     // Click handler — add horizontal price line when hline tool is active
@@ -225,8 +353,63 @@ export function PriceChart({ symbol, timeframe }: Props) {
       const price = candleSeriesRef.current.coordinateToPrice(param.point.y);
       if (price === null || !isFinite(price)) return;
 
+      if (toolRef.current === "replay_jump") {
+        if (!param.time) return;
+        const time = Number(param.time);
+        const { allCandles, setReplayIndex } = useReplayStore.getState();
+        const index = allCandles.findIndex((k) => k.time === time);
+        if (index !== -1) {
+          setReplayIndex(index);
+        }
+        setToolRef.current("cursor");
+        return;
+      }
+
       if (toolRef.current === "hline") {
-        addPriceLineRef.current(price, symbolRef.current);
+        if (!param.time) return;
+        const time = Number(param.time);
+        const newDrawing: Drawing = {
+          id:
+            typeof crypto !== "undefined" && "randomUUID" in crypto
+              ? crypto.randomUUID()
+              : `${Date.now()}-${Math.random()}`,
+          symbol: symbolRef.current,
+          type: "hline",
+          a: { time, price },
+          b: { time, price },
+        };
+        addDrawingRef.current(newDrawing);
+        setToolRef.current("cursor");
+        return;
+      }
+
+      if (toolRef.current === "trendline" || toolRef.current === "fibonacci") {
+        if (!param.time) return;
+        const time = Number(param.time);
+        if (!activeDrawingRef.current) {
+          const drawingGuide = {
+            type: toolRef.current as "trendline" | "fibonacci",
+            a: { time, price },
+            b: { time, price },
+          };
+          setActiveDrawing(drawingGuide);
+          activeDrawingRef.current = drawingGuide;
+        } else {
+          const newDrawing: Drawing = {
+            id:
+              typeof crypto !== "undefined" && "randomUUID" in crypto
+                ? crypto.randomUUID()
+                : `${Date.now()}-${Math.random()}`,
+            symbol: symbolRef.current,
+            type: activeDrawingRef.current.type,
+            a: activeDrawingRef.current.a,
+            b: { time, price },
+          };
+          addDrawingRef.current(newDrawing);
+          setActiveDrawing(null);
+          activeDrawingRef.current = null;
+          setToolRef.current("cursor");
+        }
         return;
       }
 
@@ -248,9 +431,9 @@ export function PriceChart({ symbol, timeframe }: Props) {
           });
         } else {
           setMeasure({
-            phase: "placing",
-            a: { time, price },
-            b: { time, price },
+            phase: "idle",
+            a: null,
+            b: null,
           });
         }
       }
@@ -271,6 +454,25 @@ export function PriceChart({ symbol, timeframe }: Props) {
           setMeasure((prev) =>
             prev.phase === "placing" ? { ...prev, b: { time, price } } : prev,
           );
+        }
+      }
+
+      if (
+        (toolRef.current === "trendline" || toolRef.current === "fibonacci") &&
+        activeDrawingRef.current &&
+        param.point &&
+        param.time &&
+        candleSeriesRef.current
+      ) {
+        const price = candleSeriesRef.current.coordinateToPrice(param.point.y);
+        if (price !== null && isFinite(price)) {
+          const time = Number(param.time);
+          const updated = {
+            ...activeDrawingRef.current,
+            b: { time, price },
+          };
+          setActiveDrawing(updated);
+          activeDrawingRef.current = updated;
         }
       }
 
@@ -415,7 +617,6 @@ export function PriceChart({ symbol, timeframe }: Props) {
       rsi70Ref.current = null;
     }
     requestAnimationFrame(() => recomputePaneOffsets());
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [indicators.rsi]);
 
   // MACD pane
@@ -465,7 +666,6 @@ export function PriceChart({ symbol, timeframe }: Props) {
       macdHistRef.current = null;
     }
     requestAnimationFrame(() => recomputePaneOffsets());
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [indicators.macd, indicators.rsi]);
 
   // Visibility — eye toggle (hidden state) + enabled state combined
@@ -481,7 +681,25 @@ export function PriceChart({ symbol, timeframe }: Props) {
     if (macdSignalRef.current) macdSignalRef.current.applyOptions({ visible: v("macd") });
     if (macdHistRef.current) macdHistRef.current.applyOptions({ visible: v("macd") });
     if (volumeSeriesRef.current) volumeSeriesRef.current.applyOptions({ visible: v("volume") });
+    
+    bbBasisRef.current?.applyOptions({ visible: v("bb") });
+    bbUpperRef.current?.applyOptions({ visible: v("bb") });
+    bbLowerRef.current?.applyOptions({ visible: v("bb") });
+    supertrendRef.current?.applyOptions({ visible: v("supertrend") });
   }, [indicators, hidden]);
+
+  // Sync last values to Zustand alert store so AIPanel can read them
+  const setAlertStoreLastValues = useAlertStore((s) => s.setLastValues);
+  useEffect(() => {
+    setAlertStoreLastValues(lastValues as unknown as Parameters<typeof setAlertStoreLastValues>[0]);
+  }, [lastValues, setAlertStoreLastValues]);
+
+  // Initialize Replay store with chart candles if activated
+  useEffect(() => {
+    if (isReplayActive && allCandles.length === 0 && candlesRef.current.length > 0) {
+      useReplayStore.getState().enterReplay(candlesRef.current);
+    }
+  }, [isReplayActive, allCandles]);
 
   // Recompute indicators when config changes (periods)
   useEffect(() => {
@@ -495,6 +713,60 @@ export function PriceChart({ symbol, timeframe }: Props) {
   useEffect(() => {
     updateMACD();
   }, [config.macdFast, config.macdSlow, config.macdSignal]);
+
+  useEffect(() => {
+    updateBB();
+  }, [config.bbPeriod, config.bbStdDev]);
+
+  useEffect(() => {
+    updateSuperTrend();
+  }, [config.supertrendPeriod, config.supertrendMultiplier]);
+
+  // Synchronize chart with Replay index slices
+
+  useEffect(() => {
+    if (!isReplayActive || replayIndex === -1 || allCandles.length === 0) return;
+
+    // Slice up to replayIndex
+    const sliced = allCandles.slice(0, replayIndex + 1);
+
+    // Update ref so indicators calculations use the sliced history
+    candlesRef.current = sliced;
+
+    // Set candlestick series data
+    if (candleSeriesRef.current) {
+      candleSeriesRef.current.setData(
+        sliced.map((k) => ({
+          time: k.time as UTCTimestamp,
+          open: k.open,
+          high: k.high,
+          low: k.low,
+          close: k.close,
+        })),
+      );
+    }
+    if (volumeSeriesRef.current) {
+      volumeSeriesRef.current.setData(
+        sliced.map((k) => ({
+          time: k.time as UTCTimestamp,
+          value: k.volume,
+          color: k.close >= k.open ? `${TV_COLORS.green}66` : `${TV_COLORS.red}66`,
+        })),
+      );
+    }
+
+    // Re-calculate indicators
+    updateEMAs();
+    updateRSI();
+    updateMACD();
+    updateBB();
+    updateSuperTrend();
+
+    // Sync current price for alerts & AI panel
+    if (sliced.length > 0) {
+      setCurrentPrice(sliced[sliced.length - 1].close);
+    }
+  }, [isReplayActive, replayIndex, allCandles, setCurrentPrice]);
 
   // Sync price lines from store to the candle series
   useEffect(() => {
@@ -527,13 +799,29 @@ export function PriceChart({ symbol, timeframe }: Props) {
     }
   }, [priceLines, symbol]);
 
-  // Cursor style when drawing tools are active + reset measure on tool change
+  // Cursor style when drawing tools are active + reset measure/drawings on tool change
   useEffect(() => {
     if (containerRef.current) {
       containerRef.current.style.cursor =
-        tool === "hline" || tool === "measure" ? "crosshair" : "";
+        tool === "hline" ||
+        tool === "trendline" ||
+        tool === "fibonacci" ||
+        tool === "measure"
+          ? "crosshair"
+          : tool === "eraser"
+          ? "pointer"
+          : "";
     }
-    if (tool !== "measure") setMeasure(INITIAL_MEASURE);
+    const handle = requestAnimationFrame(() => {
+      if (tool !== "measure") setMeasure(INITIAL_MEASURE);
+      if (tool !== "trendline" && tool !== "fibonacci") {
+        setActiveDrawing(null);
+      }
+    });
+    if (tool !== "trendline" && tool !== "fibonacci") {
+      activeDrawingRef.current = null;
+    }
+    return () => cancelAnimationFrame(handle);
   }, [tool]);
 
   function updateEMAs() {
@@ -624,8 +912,67 @@ export function PriceChart({ symbol, timeframe }: Props) {
     }));
   }
 
+  function updateBB() {
+    const c = candlesRef.current;
+    if (c.length === 0) return;
+    const cfg = configRef.current;
+
+    let lastBB: { upper: number; basis: number; lower: number } | null = null;
+
+    if (bbBasisRef.current && bbUpperRef.current && bbLowerRef.current) {
+      const data = bollingerBands(c, cfg.bbPeriod, cfg.bbStdDev);
+      bbBasisRef.current.setData(
+        data.map((p) => ({ time: p.time as UTCTimestamp, value: p.basis })),
+      );
+      bbUpperRef.current.setData(
+        data.map((p) => ({ time: p.time as UTCTimestamp, value: p.upper })),
+      );
+      bbLowerRef.current.setData(
+        data.map((p) => ({ time: p.time as UTCTimestamp, value: p.lower })),
+      );
+      const lastPoint = data.at(-1);
+      if (lastPoint) {
+        lastBB = { upper: lastPoint.upper, basis: lastPoint.basis, lower: lastPoint.lower };
+      }
+    }
+
+    setLastValues((prev) => ({
+      ...prev,
+      bb: lastBB,
+    }));
+  }
+
+  function updateSuperTrend() {
+    const c = candlesRef.current;
+    if (c.length === 0 || !supertrendRef.current) return;
+    const cfg = configRef.current;
+    const data = superTrend(c, cfg.supertrendPeriod, cfg.supertrendMultiplier);
+
+    supertrendRef.current.setData(
+      data.map((p) => ({
+        time: p.time as UTCTimestamp,
+        value: p.value,
+      })),
+    );
+
+    const lastPoint = data.at(-1);
+    if (lastPoint) {
+      supertrendRef.current.applyOptions({
+        color: lastPoint.trend === "up" ? TV_COLORS.green : TV_COLORS.red,
+      });
+    }
+
+    setLastValues((prev) => ({
+      ...prev,
+      supertrend: lastPoint ? { value: lastPoint.value, trend: lastPoint.trend } : null,
+    }));
+  }
+
   // Load historical data + subscribe live
   useEffect(() => {
+    if (isReplayActive) {
+      return;
+    }
     let unsub: (() => void) | null = null;
     let cancelled = false;
 
@@ -657,6 +1004,8 @@ export function PriceChart({ symbol, timeframe }: Props) {
         updateEMAs();
         updateRSI();
         updateMACD();
+        updateBB();
+        updateSuperTrend();
         chartRef.current?.timeScale().fitContent();
         requestAnimationFrame(() => recomputePaneOffsets());
 
@@ -702,10 +1051,33 @@ export function PriceChart({ symbol, timeframe }: Props) {
             updateEMAs();
             updateRSI();
             updateMACD();
+            updateBB();
+            updateSuperTrend();
             const prev = arr[arr.length - 2] ?? lastCandle;
             setLastPrice({
               value: k.close,
               pct: prev && prev.close !== 0 ? ((k.close - prev.close) / prev.close) * 100 : 0,
+            });
+
+            // Alert system check
+            setCurrentPrice(k.close);
+            checkAlerts(symbol, k.close, (triggeredAlert) => {
+              // 1. Add visual notification toast
+              const newNotif: NotificationItem = {
+                id: Math.random().toString(),
+                symbol: triggeredAlert.symbol,
+                price: triggeredAlert.price,
+                condition: triggeredAlert.condition,
+                actualPrice: k.close,
+              };
+              setNotifications((prev) => [newNotif, ...prev]);
+
+              setTimeout(() => {
+                setNotifications((prev) => prev.filter((n) => n.id !== newNotif.id));
+              }, 6000);
+
+              // 2. Trigger Telegram API notification
+              triggerAlertTelegram(triggeredAlert, k.close);
             });
           },
         });
@@ -720,7 +1092,7 @@ export function PriceChart({ symbol, timeframe }: Props) {
       cancelled = true;
       if (unsub) unsub();
     };
-  }, [symbol, timeframe]);
+  }, [symbol, timeframe, checkAlerts, setCurrentPrice, isReplayActive]);
 
   const greenOrRed = (n: number) =>
     n >= 0 ? "text-tv-green" : "text-tv-red";
@@ -784,6 +1156,20 @@ export function PriceChart({ symbol, timeframe }: Props) {
     <div className="relative h-full w-full">
       <div ref={containerRef} className="h-full w-full" />
       {measureRender}
+
+      <DrawingOverlay
+        chart={chartRef.current}
+        candleSeries={candleSeriesRef.current}
+        symbol={symbol}
+        activeDrawing={activeDrawing}
+        renderTick={renderTick}
+        candles={candlesRef.current}
+      />
+
+      <DrawingToolbar
+        chart={chartRef.current}
+        candleSeries={candleSeriesRef.current}
+      />
 
       {/* Top-left of main pane: symbol info + OHLC + Volume pill + EMA pills */}
       <div
@@ -887,6 +1273,28 @@ export function PriceChart({ symbol, timeframe }: Props) {
               onRemove={() => removeIndicator("volume")}
             />
           )}
+          {indicators.bb && (
+            <IndicatorPill
+              name={`BB ${config.bbPeriod}, ${config.bbStdDev}`}
+              value={lastValues.bb ? `${formatPrice(lastValues.bb.basis)} (${formatPrice(lastValues.bb.lower)} - ${formatPrice(lastValues.bb.upper)})` : undefined}
+              color={INDICATOR_COLORS.bb}
+              hidden={hidden.bb}
+              onToggleHide={() => toggleHidden("bb")}
+              onSettings={() => setSettingsTarget("bb")}
+              onRemove={() => removeIndicator("bb")}
+            />
+          )}
+          {indicators.supertrend && (
+            <IndicatorPill
+              name={`SuperTrend ${config.supertrendPeriod}, ${config.supertrendMultiplier}`}
+              value={lastValues.supertrend ? `${formatPrice(lastValues.supertrend.value)} (${lastValues.supertrend.trend === "up" ? "↑" : "↓"})` : undefined}
+              color={lastValues.supertrend?.trend === "up" ? TV_COLORS.green : TV_COLORS.red}
+              hidden={hidden.supertrend}
+              onToggleHide={() => toggleHidden("supertrend")}
+              onSettings={() => setSettingsTarget("supertrend")}
+              onRemove={() => removeIndicator("supertrend")}
+            />
+          )}
         </div>
       </div>
 
@@ -929,6 +1337,35 @@ export function PriceChart({ symbol, timeframe }: Props) {
           />
         </div>
       )}
+
+      {/* Visual Alerts Toasts */}
+      <div className="absolute right-4 top-16 z-50 flex flex-col gap-2 pointer-events-none select-none">
+        {notifications.map((n) => (
+          <div
+            key={n.id}
+            className="flex w-72 items-center gap-3 rounded-lg border border-tv-green/30 bg-tv-panel/95 p-3 shadow-xl backdrop-blur-md pointer-events-auto border-l-4 border-l-tv-green animate-in fade-in slide-in-from-right-4 duration-300"
+          >
+            <div className="flex h-6 w-6 items-center justify-center rounded-full bg-tv-green/15 text-tv-green shrink-0">
+              <Bell className="h-3.5 w-3.5" />
+            </div>
+            <div className="flex-1">
+              <div className="font-semibold text-tv-text text-xs">
+                ¡Alerta Activada! {n.symbol.toUpperCase()}
+              </div>
+              <div className="text-[10px] text-tv-text-dim mt-0.5 leading-normal">
+                El precio cruzó {n.condition === "above" ? "hacia arriba" : "hacia abajo"} los ${n.price.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 6 })}.
+              </div>
+            </div>
+            <button
+              onClick={() => setNotifications((prev) => prev.filter((item) => item.id !== n.id))}
+              className="text-tv-text-muted hover:text-tv-text ml-2 p-0.5 rounded hover:bg-tv-panel-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-tv-blue"
+              aria-label="Cerrar notificación"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        ))}
+      </div>
     </div>
   );
 }

@@ -10,9 +10,51 @@ export type IndicatorKey =
   | "ema200"
   | "rsi"
   | "macd"
-  | "volume";
+  | "volume"
+  | "bb"
+  | "supertrend";
 
-export type DrawingTool = "cursor" | "hline" | "measure" | "eraser";
+export type DrawingTool =
+  | "cursor"
+  | "hline"
+  | "trendline"
+  | "fibonacci"
+  | "measure"
+  | "eraser"
+  | "replay_jump";
+
+export interface Point {
+  time: number; // UTC timestamp in seconds
+  price: number;
+}
+
+export interface BaseDrawing {
+  id: string;
+  symbol: string;
+  type: "trendline" | "fibonacci" | "hline";
+  color?: string;
+  lineStyle?: "solid" | "dashed" | "dotted";
+}
+
+export interface TrendlineDrawing extends BaseDrawing {
+  type: "trendline";
+  a: Point;
+  b: Point;
+}
+
+export interface FibonacciDrawing extends BaseDrawing {
+  type: "fibonacci";
+  a: Point;
+  b: Point;
+}
+
+export interface HLineDrawing extends BaseDrawing {
+  type: "hline";
+  a: Point;
+  b: Point;
+}
+
+export type Drawing = TrendlineDrawing | FibonacciDrawing | HLineDrawing;
 
 export interface PriceLine {
   id: string;
@@ -28,6 +70,10 @@ export interface IndicatorConfig {
   macdFast: number;
   macdSlow: number;
   macdSignal: number;
+  bbPeriod: number;
+  bbStdDev: number;
+  supertrendPeriod: number;
+  supertrendMultiplier: number;
 }
 
 export const DEFAULT_CONFIG: IndicatorConfig = {
@@ -38,6 +84,10 @@ export const DEFAULT_CONFIG: IndicatorConfig = {
   macdFast: 12,
   macdSlow: 26,
   macdSignal: 9,
+  bbPeriod: 20,
+  bbStdDev: 2,
+  supertrendPeriod: 10,
+  supertrendMultiplier: 3,
 };
 
 export const INDICATOR_COLORS: Record<IndicatorKey, string> = {
@@ -47,6 +97,8 @@ export const INDICATOR_COLORS: Record<IndicatorKey, string> = {
   rsi: "#ab47bc",
   macd: "#2962ff",
   volume: "#787b86",
+  bb: "#ab47bc",
+  supertrend: "#26a69a",
 };
 
 export const DEFAULT_WATCHLIST = [
@@ -79,6 +131,11 @@ interface ChartState {
   symbolDialogOpen: boolean;
   /** Which indicator's settings dialog is open (null = closed) */
   settingsTarget: IndicatorKey | null;
+  selectedDrawingId: string | null;
+  isAIPanelOpen: boolean;
+
+  // Persisted Drawings
+  drawings: Drawing[];
 
   // Actions
   setSymbol: (s: string) => void;
@@ -94,6 +151,13 @@ interface ChartState {
   clearPriceLines: (symbol?: string) => void;
   setSymbolDialogOpen: (v: boolean) => void;
   setSettingsTarget: (k: IndicatorKey | null) => void;
+  setAIPanelOpen: (isOpen: boolean) => void;
+
+  addDrawing: (d: Drawing) => void;
+  updateDrawing: (id: string, patch: Partial<Drawing>) => void;
+  deleteDrawing: (id: string) => void;
+  clearDrawings: (symbol: string) => void;
+  setSelectedDrawingId: (id: string | null) => void;
 }
 
 export const useChartStore = create<ChartState>()(
@@ -108,6 +172,8 @@ export const useChartStore = create<ChartState>()(
         rsi: true,
         macd: false,
         volume: true,
+        bb: false,
+        supertrend: false,
       },
       hidden: {
         ema20: false,
@@ -116,6 +182,8 @@ export const useChartStore = create<ChartState>()(
         rsi: false,
         macd: false,
         volume: false,
+        bb: false,
+        supertrend: false,
       },
       config: { ...DEFAULT_CONFIG },
       watchlist: DEFAULT_WATCHLIST,
@@ -123,6 +191,8 @@ export const useChartStore = create<ChartState>()(
       priceLines: [],
       symbolDialogOpen: false,
       settingsTarget: null,
+      selectedDrawingId: null,
+      isAIPanelOpen: false,
 
       setSymbol: (symbol) => set({ symbol }),
       setTimeframe: (timeframe) => set({ timeframe }),
@@ -176,6 +246,28 @@ export const useChartStore = create<ChartState>()(
         })),
       setSymbolDialogOpen: (symbolDialogOpen) => set({ symbolDialogOpen }),
       setSettingsTarget: (settingsTarget) => set({ settingsTarget }),
+      setSelectedDrawingId: (selectedDrawingId) => set({ selectedDrawingId }),
+      setAIPanelOpen: (isAIPanelOpen) => set({ isAIPanelOpen }),
+
+      drawings: [],
+      addDrawing: (d) =>
+        set((state) => ({
+          drawings: [...state.drawings, d],
+        })),
+      updateDrawing: (id, patch) =>
+        set((state) => ({
+          drawings: state.drawings.map((d) =>
+            d.id === id ? ({ ...d, ...patch } as Drawing) : d
+          ),
+        })),
+      deleteDrawing: (id) =>
+        set((state) => ({
+          drawings: state.drawings.filter((d) => d.id !== id),
+        })),
+      clearDrawings: (symbol) =>
+        set((state) => ({
+          drawings: state.drawings.filter((d) => d.symbol !== symbol),
+        })),
     }),
     {
       name: "tv-gratis-chart-state",
@@ -186,6 +278,7 @@ export const useChartStore = create<ChartState>()(
         hidden: s.hidden,
         config: s.config,
         watchlist: s.watchlist,
+        drawings: s.drawings,
       }),
     },
   ),
